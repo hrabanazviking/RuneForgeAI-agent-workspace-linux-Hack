@@ -3051,13 +3051,37 @@ impl AgentWorkspaceLinux {
     }
 }
 
-/// schemars emits Rust-specific integer formats (`uint`, `uint8`, `uint32`,
-/// `uint64`) that strict JSON-Schema validators reject with a flood of
-/// "unknown format" warnings at client startup (opencode printed ~3.6k per
-/// launch). `format` is annotation-only in draft 2020-12 and schemars already
-/// emits the matching minimum/maximum bounds, so stripping the nonstandard
-/// values loses no information.
-fn drop_unknown_schema_formats(value: &mut serde_json::Value) {
+fn normalize_boolean_subschema(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Bool(true) => {
+            *value = serde_json::Value::Object(serde_json::Map::new());
+        }
+        serde_json::Value::Bool(false) => {
+            let mut not_any = serde_json::Map::new();
+            not_any.insert(
+                "not".to_string(),
+                serde_json::Value::Object(serde_json::Map::new()),
+            );
+            *value = serde_json::Value::Object(not_any);
+        }
+        _ => {}
+    }
+}
+
+/// Normalize schemars output for strict MCP JSON-Schema / Zod validators:
+///
+/// 1. schemars emits Rust-specific integer formats (`uint`, `uint8`, `uint32`,
+///    `uint64`) that strict JSON-Schema validators reject with a flood of
+///    "unknown format" warnings at client startup. `format` is annotation-only
+///    in draft 2020-12 and schemars already emits the matching minimum/maximum
+///    bounds, so stripping the nonstandard values loses no information.
+/// 2. schemars 1.x emits boolean JSON Schemas (`true`) for untyped
+///    `serde_json::Value` fields (such as `DoctorReport.session_runtimes`,
+///    `WorkspaceEvent.detail`, and action `arguments`). Strict MCP SDK Zod
+///    validators require object schemas in `properties`, `$defs`, `items`, and
+///    combinators, so boolean subschemas are rewritten to their equivalent
+///    object forms (`{}` for `true`, `{"not": {}}` for `false`).
+fn sanitize_schema_value(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
             if let Some(format) = map.get("format").and_then(|f| f.as_str()) {
@@ -3087,13 +3111,62 @@ fn drop_unknown_schema_formats(value: &mut serde_json::Value) {
                     map.remove("format");
                 }
             }
-            for (_, v) in map.iter_mut() {
-                drop_unknown_schema_formats(v);
+            for (key, v) in map.iter_mut() {
+                match key.as_str() {
+                    // Data-only keywords hold example/default JSON values, not subschemas.
+                    "default" | "const" | "enum" | "examples" => continue,
+                    // Keep boolean `additionalProperties` / `unevaluated*` intact for
+                    // strict JSON-Schema / OpenAPI consumers, while still recursing
+                    // when their value is an object schema.
+                    "additionalProperties" | "unevaluatedProperties" | "unevaluatedItems" => {
+                        if v.is_object() {
+                            sanitize_schema_value(v);
+                        }
+                    }
+                    // Map-of-subschemas keywords.
+                    "properties" | "patternProperties" | "$defs" | "definitions"
+                    | "dependentSchemas" => {
+                        if let serde_json::Value::Object(entries) = v {
+                            for entry in entries.values_mut() {
+                                normalize_boolean_subschema(entry);
+                                sanitize_schema_value(entry);
+                            }
+                        }
+                    }
+                    // `items` is either a single subschema (2020-12) or a tuple array (draft-07).
+                    "items" => {
+                        if let serde_json::Value::Array(items) = v {
+                            for item in items {
+                                normalize_boolean_subschema(item);
+                                sanitize_schema_value(item);
+                            }
+                        } else {
+                            normalize_boolean_subschema(v);
+                            sanitize_schema_value(v);
+                        }
+                    }
+                    // Single-subschema keywords.
+                    "additionalItems" | "contains" | "contentSchema" | "not" | "if" | "then"
+                    | "else" | "propertyNames" => {
+                        normalize_boolean_subschema(v);
+                        sanitize_schema_value(v);
+                    }
+                    // Array-of-subschemas combinator keywords.
+                    "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
+                        if let serde_json::Value::Array(items) = v {
+                            for item in items {
+                                normalize_boolean_subschema(item);
+                                sanitize_schema_value(item);
+                            }
+                        }
+                    }
+                    _ => sanitize_schema_value(v),
+                }
             }
         }
         serde_json::Value::Array(items) => {
             for v in items {
-                drop_unknown_schema_formats(v);
+                sanitize_schema_value(v);
             }
         }
         _ => {}
@@ -3102,13 +3175,13 @@ fn drop_unknown_schema_formats(value: &mut serde_json::Value) {
 
 fn sanitize_tool_schema(tool: &mut rmcp::model::Tool) {
     let mut schema = serde_json::Value::Object(tool.input_schema.as_ref().clone());
-    drop_unknown_schema_formats(&mut schema);
+    sanitize_schema_value(&mut schema);
     if let serde_json::Value::Object(map) = schema {
         tool.input_schema = std::sync::Arc::new(map);
     }
     if let Some(out) = tool.output_schema.take() {
         let mut schema = serde_json::Value::Object(out.as_ref().clone());
-        drop_unknown_schema_formats(&mut schema);
+        sanitize_schema_value(&mut schema);
         if let serde_json::Value::Object(map) = schema {
             tool.output_schema = Some(std::sync::Arc::new(map));
         }
@@ -10293,6 +10366,152 @@ mod tests {
         );
         assert_eq!(result["ttlMs"].as_u64(), Some(TOOLS_LIST_TTL_MS));
         assert_eq!(result["cacheScope"], "private");
+    }
+
+    #[tokio::test]
+    async fn tools_list_rewrites_boolean_subschemas_to_objects() {
+        fn assert_no_boolean_subschemas(value: &serde_json::Value, path: &str) {
+            let Some(map) = value.as_object() else {
+                return;
+            };
+            for (key, child) in map {
+                match key.as_str() {
+                    "default" | "const" | "enum" | "examples" => continue,
+                    "properties" | "patternProperties" | "$defs" | "definitions"
+                    | "dependentSchemas" => {
+                        if let Some(entries) = child.as_object() {
+                            for (name, subschema) in entries {
+                                let child_path = format!("{path}.{key}.{name}");
+                                assert!(
+                                    subschema.is_object(),
+                                    "subschema at {child_path} must be an object, got {subschema}"
+                                );
+                                assert_no_boolean_subschemas(subschema, &child_path);
+                            }
+                        }
+                    }
+                    "items" => {
+                        let child_path = format!("{path}.{key}");
+                        if let Some(items) = child.as_array() {
+                            for (idx, item) in items.iter().enumerate() {
+                                assert!(
+                                    item.is_object(),
+                                    "subschema at {child_path}[{idx}] must be an object, got {item}"
+                                );
+                                assert_no_boolean_subschemas(item, &format!("{child_path}[{idx}]"));
+                            }
+                        } else {
+                            assert!(
+                                child.is_object(),
+                                "subschema at {child_path} must be an object, got {child}"
+                            );
+                            assert_no_boolean_subschemas(child, &child_path);
+                        }
+                    }
+                    "additionalItems" | "contains" | "contentSchema" | "not" | "if" | "then"
+                    | "else" | "propertyNames" => {
+                        let child_path = format!("{path}.{key}");
+                        assert!(
+                            child.is_object(),
+                            "subschema at {child_path} must be an object, got {child}"
+                        );
+                        assert_no_boolean_subschemas(child, &child_path);
+                    }
+                    "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
+                        if let Some(items) = child.as_array() {
+                            for (idx, item) in items.iter().enumerate() {
+                                let child_path = format!("{path}.{key}[{idx}]");
+                                assert!(
+                                    item.is_object(),
+                                    "subschema at {child_path} must be an object, got {item}"
+                                );
+                                assert_no_boolean_subschemas(item, &child_path);
+                            }
+                        }
+                    }
+                    _ => assert_no_boolean_subschemas(child, &format!("{path}.{key}")),
+                }
+            }
+        }
+
+        let result = modern_tools_list_result().await;
+        let tools = result["tools"].as_array().expect("tools array");
+        let doctor = tools
+            .iter()
+            .find(|tool| tool["name"] == "workspace_doctor")
+            .expect("workspace_doctor tool");
+        assert!(
+            doctor["outputSchema"]["properties"]["session_runtimes"].is_object(),
+            "workspace_doctor.outputSchema.properties.session_runtimes must be an object schema"
+        );
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap_or("<unnamed>");
+            assert_no_boolean_subschemas(&tool["inputSchema"], &format!("{name}.inputSchema"));
+            if let Some(output_schema) = tool.get("outputSchema") {
+                assert_no_boolean_subschemas(output_schema, &format!("{name}.outputSchema"));
+            }
+        }
+
+        // Direct `get_tool` applies the same sanitization as `list_tools`.
+        let direct_doctor = AgentWorkspaceLinux::default()
+            .get_tool("workspace_doctor")
+            .expect("workspace_doctor via get_tool");
+        let direct_out =
+            serde_json::Value::Object(direct_doctor.output_schema.unwrap().as_ref().clone());
+        assert!(direct_out["properties"]["session_runtimes"].is_object());
+    }
+
+    #[test]
+    fn sanitize_schema_value_handles_boolean_subschemas_and_preserves_data_keywords() {
+        let mut schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "any_val": true,
+                "never_val": false,
+                "count": { "type": "integer", "format": "uint64", "default": false },
+                "raw_default": { "type": "object", "default": { "format": "uint32", "flag": true } },
+                "list": { "type": "array", "items": true, "additionalItems": false },
+                "union": { "anyOf": [true, false] },
+                "encoded": { "type": "string", "contentSchema": true }
+            },
+            "$defs": {
+                "Any": true,
+                "Never": false
+            }
+        });
+        sanitize_schema_value(&mut schema);
+
+        assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+        assert_eq!(schema["properties"]["any_val"], serde_json::json!({}));
+        assert_eq!(
+            schema["properties"]["never_val"],
+            serde_json::json!({ "not": {} })
+        );
+        assert!(schema["properties"]["count"].get("format").is_none());
+        assert_eq!(
+            schema["properties"]["count"]["default"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            schema["properties"]["raw_default"]["default"],
+            serde_json::json!({ "format": "uint32", "flag": true })
+        );
+        assert_eq!(schema["properties"]["list"]["items"], serde_json::json!({}));
+        assert_eq!(
+            schema["properties"]["list"]["additionalItems"],
+            serde_json::json!({ "not": {} })
+        );
+        assert_eq!(
+            schema["properties"]["union"]["anyOf"],
+            serde_json::json!([{}, { "not": {} }])
+        );
+        assert_eq!(
+            schema["properties"]["encoded"]["contentSchema"],
+            serde_json::json!({})
+        );
+        assert_eq!(schema["$defs"]["Any"], serde_json::json!({}));
+        assert_eq!(schema["$defs"]["Never"], serde_json::json!({ "not": {} }));
     }
 
     fn catalog_tool<'a>(catalog: &'a McpActionCatalog, name: &str) -> &'a McpActionInfo {
